@@ -13,15 +13,13 @@ import (
 
 	"log"
 
-	"cloud.google.com/go/storage"
+	gstorage "github.com/tonymet/gcloud-go/googleapis/storage"
 	"github.com/tonymet/gcloud-go/throttle"
 	"golang.org/x/sync/errgroup"
-	"google.golang.org/api/iterator"
-	"google.golang.org/api/option"
 )
 
 type AuthorizedStorageClient struct {
-	sClient *storage.Client
+	sClient *gstorage.Client
 }
 
 var FilterMap = map[string]StorageFilter{
@@ -40,14 +38,14 @@ func conditionalMkdir(path string) error {
 }
 
 // client-side filter function
-type StorageFilter func(attrs *storage.ObjectAttrs) bool
+type StorageFilter func(attrs *gstorage.ObjectAttrs) bool
 
 var (
 	imageContentTypes = [3]string{"image/jpeg", "image/png", "image/svg+xml"}
 )
 
 // filter only image types
-var StorageFilterImages = func(attrs *storage.ObjectAttrs) bool {
+var StorageFilterImages = func(attrs *gstorage.ObjectAttrs) bool {
 	for _, t := range imageContentTypes {
 		if attrs.ContentType == t {
 			return true
@@ -56,19 +54,14 @@ var StorageFilterImages = func(attrs *storage.ObjectAttrs) bool {
 	return false
 }
 
-var StorageFilterAll = func(attrs *storage.ObjectAttrs) bool {
+var StorageFilterAll = func(attrs *gstorage.ObjectAttrs) bool {
 	return true
 }
 
 func NewAuthorizedStorageClient(ctx context.Context, aClient *AuthorizedHTTPClient) (storageClient *AuthorizedStorageClient, err error) {
-	storageClient = &AuthorizedStorageClient{}
-	storageClient.sClient, err = storage.NewClient(ctx, option.WithAuthCredentials(aClient.authCredentials),
-		option.WithScopes(storage.ScopeReadOnly),
-		storage.WithJSONReads())
-	if err != nil {
-		return nil, err
-	}
-	return storageClient, nil
+	return &AuthorizedStorageClient{
+		sClient: gstorage.NewClient(aClient.Client),
+	}, nil
 }
 
 // download from GCS storage bucket
@@ -84,28 +77,23 @@ func (aClient *AuthorizedStorageClient) StorageDownload(ctx context.Context, buc
 
 	work, ctx := errgroup.WithContext(ctx)
 	var throttle = throttle.NewThrottle(4 * runtime.GOMAXPROCS(0))
-	q := storage.Query{Prefix: prefix}
-	if err := q.SetAttrSelection([]string{"Name", "ContentType"}); err != nil {
+	objects, err := aClient.sClient.ListObjects(ctx, bucket, prefix)
+	if err != nil {
 		panic(err)
 	}
-	bucketHandle := aClient.sClient.Bucket(bucket)
-	it := bucketHandle.Objects(ctx, &q)
-	for attrs, err := it.Next(); err != iterator.Done; attrs, err = it.Next() {
-		if err != nil {
-			panic(err)
-		}
+	for _, attrs := range objects {
+		attrs := attrs
 		work.Go(func() error {
 			defer throttle.Done()
 			throttle.Wait()
-			objHandle := bucketHandle.Object(attrs.Name)
 			outputFileName := attrs.Name
-			if !filter(attrs) {
+			if !filter(&attrs) {
 				return nil
 			} else if err := rootMkdirAll(root, outputFileName); err != nil {
 				return err
 			} else if outF, err := root.Create(outputFileName); err != nil {
 				return err
-			} else if objReader, err := objHandle.NewReader(ctx); err != nil {
+			} else if objReader, err := aClient.sClient.DownloadObject(ctx, bucket, attrs.Name); err != nil {
 				return err
 			} else if _, err := io.Copy(outF, objReader); err != nil {
 				return err
@@ -181,12 +169,7 @@ func (aClient *AuthorizedStorageClient) StorageUploadDirectory(ctx context.Conte
 				return err
 			}
 			defer f.Close()
-			wc := aClient.sClient.Bucket(bucketName).Object(objectName).NewWriter(ctx)
-			if _, err := io.Copy(wc, f); err != nil {
-				_ = wc.Close()
-				return err
-			}
-			if err := wc.Close(); err != nil {
+			if err := aClient.sClient.UploadObject(ctx, bucketName, objectName, "", f); err != nil {
 				return err
 			}
 			log.Printf("Uploaded %s to gs://%s/%s\n", path, bucketName, objectName)

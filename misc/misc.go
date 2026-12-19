@@ -15,12 +15,12 @@ import (
 	"strings"
 	"time"
 
-	"cloud.google.com/go/pubsub"
-	"cloud.google.com/go/storage"
 	"github.com/tonymet/gcloud-go/github"
+	"github.com/tonymet/gcloud-go/googleapis/auth"
+	gpubsub "github.com/tonymet/gcloud-go/googleapis/pubsub"
+	gstorage "github.com/tonymet/gcloud-go/googleapis/storage"
 	"github.com/tonymet/gcloud-go/kms"
 	_ "golang.org/x/crypto/x509roots/fallback"
-	"google.golang.org/api/iterator"
 )
 
 var (
@@ -62,47 +62,32 @@ func (bc BuildCommand) toJson() ([]byte, error) {
 
 // uploadFile uploads an object.
 func SetObject(bucket, object, contents string) error {
-	ctx := context.Background()
-	client, err := storage.NewClient(ctx)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	httpClient, err := auth.NewHTTPClient(ctx, gstorage.ScopeReadWrite)
 	if err != nil {
 		panic(err)
 	}
-	defer client.Close() //nolint:errcheck
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
-	defer cancel()
-	f := strings.NewReader(contents)
-	o := client.Bucket(bucket).Object(object)
-	//o = o.If(storage.Conditions{DoesNotExist: true})
-	wc := o.NewWriter(ctx)
-	if _, err = io.Copy(wc, f); err != nil {
-		panic(err)
-	}
-	if err := wc.Close(); err != nil {
+	client := gstorage.NewClient(httpClient)
+	if err := client.UploadObject(ctx, bucket, object, "text/plain", strings.NewReader(contents)); err != nil {
 		panic(err)
 	}
 	return nil
 }
 
 func SyncDown(bucket, prefix string) {
-	ctx := context.Background()
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	client, err := storage.NewClient(ctx)
+	httpClient, err := auth.NewHTTPClient(ctx, gstorage.ScopeReadOnly)
 	if err != nil {
 		panic(err)
 	}
-	defer client.Close() //nolint:errcheck
-	bkt := client.Bucket(bucket)
-	query := &storage.Query{Prefix: prefix}
-	it := bkt.Objects(ctx, query)
-	for {
-		attrs, err := it.Next()
-		if err == iterator.Done {
-			break
-		}
-		if err != nil {
-			log.Fatal(err)
-		}
+	client := gstorage.NewClient(httpClient)
+	objects, err := client.ListObjects(ctx, bucket, prefix)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, attrs := range objects {
 		logErr("name: %s\n", attrs.Name)
 		switch {
 		case strings.HasSuffix(attrs.Name, "/"):
@@ -110,73 +95,74 @@ func SyncDown(bucket, prefix string) {
 				panic(err)
 			}
 		default:
-			if h, err := bkt.Object(attrs.Name).NewReader(ctx); err != nil {
-				panic(err)
-			} else if f, err := os.Create(attrs.Name); err != nil {
-				panic(err)
-			} else if _, err := io.Copy(f, h); err != nil {
+			h, err := client.DownloadObject(ctx, bucket, attrs.Name)
+			if err != nil {
 				panic(err)
 			}
+			f, err := os.Create(attrs.Name)
+			if err != nil {
+				h.Close()
+				panic(err)
+			}
+			if _, err := io.Copy(f, h); err != nil {
+				h.Close()
+				f.Close()
+				panic(err)
+			}
+			h.Close()
+			f.Close()
 		}
 	}
 }
 func GetObjectStdout(bucket, object string) {
-	ctx := context.Background()
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	obj := GetObject(ctx, bucket, object)
-	if r, err := obj.NewReader(ctx); err != nil {
-		panic(err)
-	} else if _, err := io.Copy(os.Stdout, r); err != nil {
+	r := GetObject(ctx, bucket, object)
+	defer r.Close()
+	if _, err := io.Copy(os.Stdout, r); err != nil {
 		panic(err)
 	}
 }
 
 func GetObjectContents(bucket, object string) string {
-	ctx := context.Background()
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	obj := GetObject(ctx, bucket, object)
-	r, err := obj.NewReader(ctx)
-	if err != nil {
-		panic(err)
-	}
+	r := GetObject(ctx, bucket, object)
+	defer r.Close()
 	var result strings.Builder
-	_, err = io.Copy(&result, r)
-	if err != nil {
+	if _, err := io.Copy(&result, r); err != nil {
 		panic(err)
 	}
 	return result.String()
 }
 
-func GetObject(ctx context.Context, bucket, object string) *storage.ObjectHandle {
-	client, err := storage.NewClient(ctx)
+func GetObject(ctx context.Context, bucket, object string) io.ReadCloser {
+	httpClient, err := auth.NewHTTPClient(ctx, gstorage.ScopeReadOnly)
 	if err != nil {
 		panic(err)
 	}
-	defer client.Close() //nolint:errcheck
-	bkt := client.Bucket(bucket)
-	return bkt.Object(object)
+	client := gstorage.NewClient(httpClient)
+	r, err := client.DownloadObject(ctx, bucket, object)
+	if err != nil {
+		panic(err)
+	}
+	return r
 }
 
 func PubSubPush(project, topic string, object any) error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	c, err := pubsub.NewClient(ctx, project)
+	httpClient, err := auth.NewHTTPClient(ctx, gpubsub.Scope)
 	if err != nil {
 		panic(err)
 	}
-	t := c.Topic(topic)
-	defer t.Stop()
-	if marshalled, err := json.Marshal(object); err != nil {
+	c := gpubsub.NewClient(httpClient)
+	marshalled, err := json.Marshal(object)
+	if err != nil {
 		return err
-	} else {
-		pr := t.Publish(ctx, &pubsub.Message{Data: marshalled})
-		if _, err := pr.Get(ctx); err != nil {
-			return err
-		}
 	}
-	return nil
+	_, err = c.Publish(ctx, project, topic, marshalled)
+	return err
 }
 
 func IncrementVersion(v string) string {

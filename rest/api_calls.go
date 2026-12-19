@@ -13,9 +13,7 @@ import (
 	fs "github.com/tonymet/gcloud-go/fs"
 	"golang.org/x/sync/errgroup"
 
-	"cloud.google.com/go/auth"
-	"cloud.google.com/go/auth/credentials"
-	"cloud.google.com/go/auth/httptransport"
+	"github.com/tonymet/gcloud-go/googleapis/auth"
 )
 
 const REST_PAGE_SIZE = 1000
@@ -40,27 +38,22 @@ type JWTConfig struct {
 // oauth2 credentials attached
 type AuthorizedHTTPClient struct {
 	*http.Client
-	authCredentials *auth.Credentials
+	tokenSource auth.TokenSource
 }
 
 // use ADC creds to authorize the default client
 func AuthorizeClientDefault(ctx context.Context) (*AuthorizedHTTPClient, error) {
-	if creds, err := credentials.DetectDefault(&credentials.DetectOptions{
-		Scopes: []string{
-			"https://www.googleapis.com/auth/firebase",
-			"https://www.googleapis.com/auth/firebase.readonly",
-			"https://www.googleapis.com/auth/devstorage.read_only",
-		},
-	}); err != nil {
+	ts, err := auth.DetectDefault(ctx,
+		"https://www.googleapis.com/auth/firebase",
+		"https://www.googleapis.com/auth/firebase.readonly",
+		"https://www.googleapis.com/auth/devstorage.read_only",
+	)
+	if err != nil {
 		panic(err)
-	} else if client, err := httptransport.NewClient(&httptransport.Options{
-		Credentials: creds,
-	}); err != nil {
-		panic(err)
-	} else {
-		log.Printf("credentials authorized.")
-		return &AuthorizedHTTPClient{client, creds}, nil
 	}
+	client := auth.NewClientWithTokenSource(ts)
+	log.Printf("credentials authorized.")
+	return &AuthorizedHTTPClient{client, ts}, nil
 }
 
 // rest call to upload file list to firebase

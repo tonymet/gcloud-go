@@ -18,48 +18,51 @@ const (
 	OP_DEPLOY        = "deploy"
 )
 
-var (
-	flagSource, flagTemp, flagSite                   *string
-	flagBucket, flagPrefix, flagTarget, flagFbTarget *string
-	cmdDeploy, cmdStorage                            *flag.FlagSet
-	flagFilter                                       rest.StorageFilter = rest.StorageFilterImages
-)
+func newDeployFlags() (*flag.FlagSet, *string, *string, *string, *string) {
+	fs := flag.NewFlagSet("deploy", flag.ExitOnError)
+	flagTemp := fs.String("temp", os.TempDir(), "temp directory for staging files prior to upload")
+	rest.FlagConn = fs.Int("connections", 8, "number of connections")
+	flagSource := fs.String("source", "content", "Source directory for content")
+	flagSite := fs.String("site", "default", "Name of site (not project)")
+	flagFbTarget := fs.String("fbtarget", "prod", "Name of target in firebase.json")
+	return fs, flagTemp, flagSource, flagSite, flagFbTarget
+}
 
-func init() {
-	cmdDeploy = flag.NewFlagSet("deploy", flag.ExitOnError)
-	flagTemp = cmdDeploy.String("temp", os.TempDir(), "temp directory for staging files prior to upload")
-	rest.FlagConn = cmdDeploy.Int("connections", 8, "number of connections")
-	flagSource = cmdDeploy.String("source", "content", "Source directory for content")
-	flagSite = cmdDeploy.String("site", "default", "Name of site (not project)")
-	flagFbTarget = cmdDeploy.String("fbtarget", "prod", "Name of target in firebase.json")
-	cmdStorage = flag.NewFlagSet("storage", flag.ExitOnError)
-	flagBucket = cmdStorage.String("bucket", "", "GCS Bucket")
-	flagPrefix = cmdStorage.String("prefix", "/", "GCS Object Prefix")
-	flagTarget = cmdStorage.String("target", ".", "Target Directory for download")
-	cmdStorage.Func("filter", "[default=filter] images|all how to filter files.", func(flag string) error {
-		var ok bool
-		flagFilter, ok = rest.FilterMap[flag]
+func newStorageFlags() (*flag.FlagSet, *string, *string, *string, *rest.StorageFilter) {
+	fs := flag.NewFlagSet("storage", flag.ExitOnError)
+	flagBucket := fs.String("bucket", "", "GCS Bucket")
+	flagPrefix := fs.String("prefix", "/", "GCS Object Prefix")
+	flagTarget := fs.String("target", ".", "Target Directory for download")
+	var flagFilter rest.StorageFilter = rest.StorageFilterImages
+	fs.Func("filter", "[default=filter] images|all how to filter files.", func(flag string) error {
+		f, ok := rest.FilterMap[flag]
 		if !ok {
 			return errors.New(flag + " not found")
 		}
+		flagFilter = f
 		return nil
 	})
+	return fs, flagBucket, flagPrefix, flagTarget, &flagFilter
 }
+
 func usage() {
+	cmdDeploy, _, _, _, _ := newDeployFlags()
+	cmdStorage, _, _, _, _ := newStorageFlags()
 	fmt.Fprintf(os.Stderr, "usage: %s deploy|storage|storage-upload [options]\n options:\n", os.Args[0])
 	cmdDeploy.PrintDefaults()
 	fmt.Fprintf(os.Stderr, "storage:\n")
 	cmdStorage.PrintDefaults()
 }
-func main() {
-	if len(os.Args) < 2 {
+
+func run(ctx context.Context, args []string) {
+	if len(args) < 1 {
 		usage()
 		return
 	}
-	ctx := context.Background()
-	switch os.Args[1] {
+	switch args[0] {
 	case "deploy":
-		if err := cmdDeploy.Parse(os.Args[2:]); err != nil {
+		cmdDeploy, flagTemp, flagSource, flagSite, flagFbTarget := newDeployFlags()
+		if err := cmdDeploy.Parse(args[1:]); err != nil {
 			panic(err)
 		} else if client, err := rest.AuthorizeClientDefault(ctx); err != nil {
 			panic(err)
@@ -86,18 +89,20 @@ func main() {
 			panic(err)
 		}
 	case "storage":
-		if err := cmdStorage.Parse(os.Args[2:]); err != nil {
+		cmdStorage, flagBucket, flagPrefix, flagTarget, flagFilter := newStorageFlags()
+		if err := cmdStorage.Parse(args[1:]); err != nil {
 			panic(err)
 		}
 		if client, err := rest.AuthorizeClientDefault(ctx); err != nil {
 			panic(err)
 		} else if sClient, err := rest.NewAuthorizedStorageClient(ctx, client); err != nil {
 			panic(err)
-		} else if err := sClient.StorageDownload(ctx, *flagBucket, *flagPrefix, *flagTarget, flagFilter); err != nil {
+		} else if err := sClient.StorageDownload(ctx, *flagBucket, *flagPrefix, *flagTarget, *flagFilter); err != nil {
 			panic(err)
 		}
 	case "storage-upload":
-		if err := cmdStorage.Parse(os.Args[2:]); err != nil {
+		cmdStorage, flagBucket, flagPrefix, flagTarget, _ := newStorageFlags()
+		if err := cmdStorage.Parse(args[1:]); err != nil {
 			panic(err)
 		}
 		if client, err := rest.AuthorizeClientDefault(ctx); err != nil {
@@ -110,4 +115,8 @@ func main() {
 	default:
 		usage()
 	}
+}
+
+func main() {
+	run(context.Background(), os.Args[1:])
 }

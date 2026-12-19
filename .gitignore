@@ -11,3 +11,4 @@ test-output*
 public
 output/**
 dist
+/gcloud-go

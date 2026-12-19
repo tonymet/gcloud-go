@@ -5,31 +5,19 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"hash"
-	"hash/crc32"
 	"io"
 
-	"cloud.google.com/go/auth/credentials"
-	kms "cloud.google.com/go/kms/apiv1"
-	"cloud.google.com/go/kms/apiv1/kmspb"
+	"github.com/tonymet/gcloud-go/googleapis/auth"
+	gkms "github.com/tonymet/gcloud-go/googleapis/kms"
 	_ "golang.org/x/crypto/x509roots/fallback"
-	"google.golang.org/api/option"
-	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
-func getClient(ctx context.Context) (*kms.KeyManagementClient, error) {
-	creds, err := credentials.DetectDefault(
-		&credentials.DetectOptions{
-			Scopes: []string{"https://www.googleapis.com/auth/cloudkms"},
-		},
-	)
+func getClient(ctx context.Context) (*gkms.Client, error) {
+	httpClient, err := auth.NewHTTPClient(ctx, gkms.Scope)
 	if err != nil {
-		return &kms.KeyManagementClient{}, err
+		return nil, fmt.Errorf("failed to create kms client: %w", err)
 	}
-	client, err := kms.NewKeyManagementClient(ctx, option.WithAuthCredentials(creds))
-	if err != nil {
-		return &kms.KeyManagementClient{}, fmt.Errorf("failed to create kms client: %w", err)
-	}
-	return client, nil
+	return gkms.NewClient(httpClient), nil
 }
 
 // sign a digest instead of the message. Useful when you need to hash
@@ -37,40 +25,17 @@ func getClient(ctx context.Context) (*kms.KeyManagementClient, error) {
 func SignAsymmetricDigest(ctx context.Context, w io.Writer, name string, digest hash.Hash) error {
 	client, err := getClient(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to create kms client: %w", err)
+		return err
 	}
-	defer client.Close() //nolint:errcheck
-	// Optional but recommended: Compute digest's CRC32C.
-	crc32c := func(data []byte) uint32 {
-		t := crc32.MakeTable(crc32.Castagnoli)
-		return crc32.Checksum(data, t)
-
-	}
-	digestCRC32C := crc32c(digest.Sum(nil))
-	req := &kmspb.AsymmetricSignRequest{
-		Name: name,
-		Digest: &kmspb.Digest{
-			Digest: &kmspb.Digest_Sha256{
-				Sha256: digest.Sum(nil),
-			},
-		},
-		DigestCrc32C: wrapperspb.Int64(int64(digestCRC32C)),
-	}
-	result, err := client.AsymmetricSign(ctx, req)
+	sig, err := client.AsymmetricSignSHA256(ctx, name, digest.Sum(nil))
 	if err != nil {
 		return fmt.Errorf("failed to sign digest: %w", err)
 	}
-	if !result.VerifiedDigestCrc32C ||
-		result.Name != req.Name ||
-		int64(crc32c(result.Signature)) != result.SignatureCrc32C.Value {
-		return fmt.Errorf("AsymmetricSign: request corrupted in-transit")
-	}
-	n, err := w.Write(result.Signature)
-	if n != len(result.Signature) || err != nil {
+	n, err := w.Write(sig)
+	if n != len(sig) || err != nil {
 		return err
 	}
 	return nil
-
 }
 
 // sign the message using the

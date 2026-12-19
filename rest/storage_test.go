@@ -1,19 +1,19 @@
 package rest
 
 import (
-	"cloud.google.com/go/storage"
+	gstorage "github.com/tonymet/gcloud-go/googleapis/storage"
 	"testing"
 )
 
 type testParams struct {
-	arg  storage.ObjectAttrs
+	arg  gstorage.ObjectAttrs
 	want bool
 }
 
 var testFixtures = []testParams{
-	{storage.ObjectAttrs{ContentType: "image/png"}, true},
-	{storage.ObjectAttrs{ContentType: "application/binary"}, false},
-	{storage.ObjectAttrs{ContentType: "image/svg+xml"}, true},
+	{gstorage.ObjectAttrs{ContentType: "image/png"}, true},
+	{gstorage.ObjectAttrs{ContentType: "application/binary"}, false},
+	{gstorage.ObjectAttrs{ContentType: "image/svg+xml"}, true},
 }
 
 func BenchmarkStorageFilterImages(b *testing.B) {
