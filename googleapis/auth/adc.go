@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -22,8 +23,9 @@ import (
 )
 
 const (
-	defaultTokenURI    = "https://oauth2.googleapis.com/token"
-	defaultMetadataURL = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+	defaultTokenURI           = "https://oauth2.googleapis.com/token"
+	defaultMetadataURL        = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+	defaultCloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
 )
 
 // TokenSource returns a valid OAuth2 access token.
@@ -109,14 +111,17 @@ func DetectDefault(ctx context.Context, scopes ...string) (TokenSource, error) {
 }
 
 type adcFile struct {
-	Type         string `json:"type"`
-	ClientEmail  string `json:"client_email"`
-	PrivateKey   string `json:"private_key"`
-	PrivateKeyID string `json:"private_key_id"`
-	TokenURI     string `json:"token_uri"`
-	ClientID     string `json:"client_id"`
-	ClientSecret string `json:"client_secret"`
-	RefreshToken string `json:"refresh_token"`
+	Type                           string   `json:"type"`
+	ClientEmail                    string   `json:"client_email"`
+	PrivateKey                     string   `json:"private_key"`
+	PrivateKeyID                   string   `json:"private_key_id"`
+	TokenURI                       string   `json:"token_uri"`
+	ClientID                       string   `json:"client_id"`
+	ClientSecret                   string   `json:"client_secret"`
+	RefreshToken                   string   `json:"refresh_token"`
+	ServiceAccountImpersonationURL string   `json:"service_account_impersonation_url"`
+	SourceCredentials              *adcFile `json:"source_credentials"`
+	Delegates                      []string `json:"delegates"`
 }
 
 func tokenSourceFromFile(path string, scopes []string) (TokenSource, error) {
@@ -128,11 +133,17 @@ func tokenSourceFromFile(path string, scopes []string) (TokenSource, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse credentials %s: %w", path, err)
 	}
+	return tokenSourceFromConfig(cfg, scopes, http.DefaultClient)
+}
+
+func tokenSourceFromConfig(cfg adcFile, scopes []string, client *http.Client) (TokenSource, error) {
 	switch cfg.Type {
 	case "service_account":
-		return newServiceAccountTokenSource(cfg, scopes, http.DefaultClient)
+		return newServiceAccountTokenSource(cfg, scopes, client)
 	case "authorized_user":
-		return newAuthorizedUserTokenSource(cfg, http.DefaultClient), nil
+		return newAuthorizedUserTokenSource(cfg, client), nil
+	case "impersonated_service_account":
+		return newImpersonatedServiceAccountTokenSource(cfg, scopes, client)
 	default:
 		return nil, fmt.Errorf("unsupported credential type %q", cfg.Type)
 	}
@@ -266,4 +277,78 @@ func exchangeToken(ctx context.Context, client *http.Client, tokenURI string, fo
 		return "", time.Time{}, fmt.Errorf("oauth2 token error (%d): %s %s", res.StatusCode, tr.Error, tr.ErrorDesc)
 	}
 	return tr.AccessToken, time.Now().Add(time.Duration(tr.ExpiresIn) * time.Second), nil
+}
+
+func newImpersonatedServiceAccountTokenSource(cfg adcFile, scopes []string, client *http.Client) (TokenSource, error) {
+	if cfg.ServiceAccountImpersonationURL == "" {
+		return nil, fmt.Errorf("impersonated_service_account missing service_account_impersonation_url")
+	}
+	if cfg.SourceCredentials == nil {
+		return nil, fmt.Errorf("impersonated_service_account missing source_credentials")
+	}
+	sourceTS, err := tokenSourceFromConfig(*cfg.SourceCredentials, []string{defaultCloudPlatformScope}, client)
+	if err != nil {
+		return nil, fmt.Errorf("impersonated_service_account source credentials: %w", err)
+	}
+	reqScopes := scopes
+	if len(reqScopes) == 0 {
+		reqScopes = []string{defaultCloudPlatformScope}
+	}
+
+	return &cachedTokenSource{
+		fetch: func(ctx context.Context) (string, time.Time, error) {
+			sourceTok, err := sourceTS.Token(ctx)
+			if err != nil {
+				return "", time.Time{}, fmt.Errorf("impersonated_service_account source token: %w", err)
+			}
+			payload, err := json.Marshal(struct {
+				Scope     []string `json:"scope"`
+				Delegates []string `json:"delegates,omitempty"`
+			}{
+				Scope:     reqScopes,
+				Delegates: cfg.Delegates,
+			})
+			if err != nil {
+				return "", time.Time{}, err
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.ServiceAccountImpersonationURL, bytes.NewReader(payload))
+			if err != nil {
+				return "", time.Time{}, err
+			}
+			req.Header.Set("Authorization", "Bearer "+sourceTok)
+			req.Header.Set("Content-Type", "application/json")
+
+			res, err := client.Do(req)
+			if err != nil {
+				return "", time.Time{}, err
+			}
+			defer res.Body.Close()
+			body, err := io.ReadAll(res.Body)
+			if err != nil {
+				return "", time.Time{}, err
+			}
+			if res.StatusCode < 200 || res.StatusCode > 299 {
+				return "", time.Time{}, fmt.Errorf("iamcredentials error (%d): %s", res.StatusCode, string(body))
+			}
+			var resp struct {
+				AccessToken string `json:"accessToken"`
+				ExpireTime  string `json:"expireTime"`
+			}
+			if err := json.Unmarshal(body, &resp); err != nil {
+				return "", time.Time{}, fmt.Errorf("decode iamcredentials response: %w", err)
+			}
+			if resp.AccessToken == "" {
+				return "", time.Time{}, fmt.Errorf("iamcredentials response missing accessToken")
+			}
+			expiry := time.Now().Add(time.Hour)
+			if resp.ExpireTime != "" {
+				parsed, err := time.Parse(time.RFC3339Nano, resp.ExpireTime)
+				if err != nil {
+					return "", time.Time{}, fmt.Errorf("parse iamcredentials expireTime %q: %w", resp.ExpireTime, err)
+				}
+				expiry = parsed
+			}
+			return resp.AccessToken, expiry, nil
+		},
+	}, nil
 }
