@@ -3,6 +3,7 @@
 !cmd
 !compress
 !rest
+!googleapis
 !fs
 !throttle
 !go.mod
